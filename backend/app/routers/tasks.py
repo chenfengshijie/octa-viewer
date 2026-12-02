@@ -26,5 +26,6 @@ def get_samples() -> dict:
 
 
 @router.get("/models")
-def get_models() -> dict:
-    return {"models": registry.list_models()}
+def get_models(task_id: str | None = None) -> dict:
+    """模型列表；带 task_id 时只返回支持该任务的模型（如 faz 任务不再出现大血管模型）。"""
+    return {"models": registry.list_models(task_id)}

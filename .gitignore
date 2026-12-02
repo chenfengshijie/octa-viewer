@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 venv/
 
+# serve.sh 的运行时文件（pid / 日志）
+backend/var/
+
 # Node
 node_modules/
 frontend/dist/

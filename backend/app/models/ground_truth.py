@@ -79,7 +79,7 @@ def _vessel(sdir: Path, sid: str, mask_dir: Path | None = None, mask_url_base: s
     union: np.ndarray | None = None  # 全血管（含毛细，不含 FAZ）
     for c in VESSEL_CLASSES:
         m = _load_mask(mdir, c["key"])
-        if m is not None or not user_version:  # 用户版本中被清空的类别不再下发叠加层（指标保留）
+        if m is not None:  # 缺失 / 被清空的类别（无 GT 或用户版本中已删除）不下发叠加层，指标保留
             overlays.append({**c, "mask_url": f"{ubase}/mask_{c['key']}.png"})
         value = None
         if m is not None:
@@ -109,10 +109,7 @@ def _faz(sdir: Path, sid: str, mask_dir: Path | None = None, mask_url_base: str 
     metrics: list[dict] = []
     pred_url = None
     m = _load_mask(mdir, "faz")
-    if m is None and user_version:
-        overlays: list[dict] = []  # 用户清空了 FAZ 掩膜
-    else:
-        overlays = [{**faz, "mask_url": f"{ubase}/mask_faz.png"}]
+    overlays: list[dict] = [] if m is None else [{**faz, "mask_url": f"{ubase}/mask_faz.png"}]  # 缺失或被清空则不下发
     if m is not None:
         count = int(np.count_nonzero(m))
         area = count * PIXEL_AREA_MM2

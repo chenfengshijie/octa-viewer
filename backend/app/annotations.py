@@ -6,6 +6,7 @@ mask_*.png / lab/*.png），之后每次保存只覆盖被编辑的文件。原�
 """
 import base64
 import binascii
+import functools
 import json
 import shutil
 import time
@@ -20,7 +21,8 @@ from app.taskdefs import TASK_MAP
 
 ANNOTATIONS_DIR = DATA_DIR / "annotations"
 
-# 各标注任务的单类掩膜尺寸 (w, h)；faz3d 的切片与 B-scan 同尺寸
+# 各标注任务单类掩膜的默认尺寸 (w, h)（OCTA-500 6mm）；实际按样本图像尺寸校验，见 mask_size。
+# faz3d 的切片与 B-scan 同尺寸
 MASK_SIZES: dict[str, tuple[int, int]] = {
     "vessel": (400, 400),
     "faz": (400, 400),
@@ -41,6 +43,26 @@ def _check_sample_task(sid: str, task_id: str) -> None:
         raise AnnotationError(f"任务 {task_id} 不支持标注编辑")
     if not (SAMPLES_DIR / sid).is_dir():
         raise AnnotationError(f"样本 {sid} 不存在")
+
+
+@functools.lru_cache(maxsize=8192)
+def mask_size(task_id: str, sid: str) -> tuple[int, int]:
+    """该任务在此样本上的掩膜尺寸 (w, h)：取样本自身图像尺寸以兼容其他视场，读不到时回落默认值。"""
+    name = "vol/001.jpg" if task_id == "faz3d" else "proj_octa.png"
+    try:
+        with Image.open(SAMPLES_DIR / sid / name) as im:
+            return im.size
+    except (OSError, ValueError):
+        return MASK_SIZES[task_id]
+
+
+@functools.lru_cache(maxsize=8192)
+def n_slices(sid: str) -> int:
+    """样本 B-scan 张数（faz3d 可保存的切片数），读不到时回落 OCTA-500 的 400。"""
+    try:
+        return sum(1 for p in (SAMPLES_DIR / sid / "vol").iterdir() if p.suffix.lower() == ".jpg")
+    except OSError:
+        return 400
 
 
 def task_class_keys(task_id: str) -> list[str]:
@@ -105,7 +127,7 @@ def _fork_from_gt(sid: str, task_id: str, dest: Path) -> None:
     """把 GT 掩膜复制为用户的初始版本（缺失的 GT 掩膜以全黑图占位）。"""
     dest.mkdir(parents=True, exist_ok=True)
     sdir = SAMPLES_DIR / sid
-    size = MASK_SIZES[task_id]
+    size = mask_size(task_id, sid)
     if task_id == "faz3d":
         lab_src, lab_dst = sdir / "lab", dest / "lab"
         lab_dst.mkdir(parents=True, exist_ok=True)
@@ -146,7 +168,7 @@ def save_annotation(
         _fork_from_gt(sid, task_id, udir)
     udir.mkdir(parents=True, exist_ok=True)
 
-    size = MASK_SIZES[task_id]
+    size = mask_size(task_id, sid)
     if task_id == "faz3d":
         lab = udir / "lab"
         lab.mkdir(exist_ok=True)
@@ -155,8 +177,8 @@ def save_annotation(
                 n = int(n_text)
             except (TypeError, ValueError) as exc:
                 raise AnnotationError(f"非法切片号 {n_text!r}") from exc
-            if not 1 <= n <= 400:
-                raise AnnotationError(f"切片号 {n} 超出范围 (1..400)")
+            if not 1 <= n <= n_slices(sid):
+                raise AnnotationError(f"切片号 {n} 超出范围 (1..{n_slices(sid)})")
             if b64 is None:  # 用户清空该切片 -> 删除，展示时回退为 GT 切片
                 (lab / f"{n:03d}.png").unlink(missing_ok=True)
                 continue
