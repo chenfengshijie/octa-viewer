@@ -1,48 +1,67 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import { fetchBoundaryCurves } from '../../api.js';
 import ImageViewer from '../ImageViewer.jsx';
-import InferenceCard from '../InferenceCard.jsx';
+import MetricCard from '../MetricCard.jsx';
 import SampleInfoCard from '../SampleInfoCard.jsx';
 import Slider from '../Slider.jsx';
+import WorkspaceSplit from '../WorkspaceSplit.jsx';
+import VersionPanel from '../annotation/VersionPanel.jsx';
+import useAnnotationShortcuts from '../annotation/useAnnotationShortcuts.js';
 
 const DEFAULT_Y = 159; // 默认停在中央凹附近（B-scan 160）
-const QUICK_JUMPS = [0, 79, 159, 239, 319, 399]; // 快捷切片位置（y 行号）
-
-// 曲线缓存：拖动滑块来回浏览时不重复请求
+const QUICK_JUMPS = [0, 79, 159, 239, 319, 399];
 const curveCache = new Map();
 
 /**
- * 分层任务视图：滑块 y 直接决定显示的 B-scan（第 y+1 张，即体数据在行 y 的切面）
- * 与叠加的 6 条边界曲线（GT_Layers 在该行的深度值），图像与标注严格一一对应。
- * 曲线画在与影像对齐的 canvas 上（逻辑坐标 = 影像原始像素坐标，x→列，points[i]→深度行）。
- *
- * @param {{
- *   sampleId: string,
- *   sample: object|null,
- *   result: object|null,  // 推理结果
- *   running: boolean,
- *   runId: number,
- *   runError: string|null,
- *   onRun: () => void,
- * }} props
+ * 视网膜分层工作台视图（只读浏览）：
+ * - 自动加载 B-scan 与 6 条层边界曲线，支持 ← / → 快捷键逐层浏览、按住 V 隐藏曲线、单条边界显隐开关
  */
-export default function LayersView({ task, sampleId, sample, result, running, runId, runError, onRun }) {
+export default function LayersView({
+  task,
+  sampleId,
+  sample,
+  result,
+  running,
+  loadVersion,
+  runError,
+  models,
+  model,
+  onModelChange,
+  onReload,
+  inspectorOpen,
+  onCloseInspector,
+}) {
   const [y, setY] = useState(DEFAULT_Y);
   const [curves, setCurves] = useState(null);
-  const [dims, setDims] = useState(null); // B-scan 原始像素尺寸（canvas 逻辑坐标）
+  const [visibleMap, setVisibleMap] = useState({});
+  const [curvesHidden, setCurvesHidden] = useState(false);
+  const [dims, setDims] = useState(null);
   const canvasRef = useRef(null);
 
   const sliceNo = String(y + 1).padStart(3, '0');
   const bscanUrl = sampleId ? `/data/samples/${sampleId}/vol/${sliceNo}.jpg` : null;
 
-  // 换样本或重新推理后复位浏览状态
   useEffect(() => {
     setY(DEFAULT_Y);
     setCurves(null);
     setDims(null);
-  }, [sampleId, runId]);
+  }, [sampleId]);
 
-  // 拉取当前行 y 的边界曲线（带缓存；abort 语义：仅采纳最新一次请求）
+  const stepY = useCallback(delta => {
+    setY(prev => Math.min(399, Math.max(0, prev + delta)));
+  }, []);
+
+  const { peekHide } = useAnnotationShortcuts({
+    editing: false,
+    onPrevSlice: () => stepY(-1),
+    onNextSlice: () => stepY(1),
+    enableMaskPeek: true,
+  });
+
+  const hideAll = peekHide || curvesHidden;
+
+  // 拉取当前行 y 的边界曲线（带缓存）
   useEffect(() => {
     if (!sampleId || !result) return undefined;
     const cacheKey = `${sampleId}:${y}`;
@@ -57,29 +76,28 @@ export default function LayersView({ task, sampleId, sample, result, running, ru
         curveCache.set(cacheKey, next);
         if (alive) setCurves(next);
       })
-      .catch(() => {
-        /* 曲线加载失败时保留上一次结果 */
-      });
+      .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [sampleId, y, result, runId]);
+  }, [sampleId, y, result, loadVersion]);
 
-  // 将边界曲线绘制到与影像对齐的 canvas（x→列，points[i]→深度行）
+  // 绘制边界曲线
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !dims) return;
-    const dpr = 2; // 2 倍采样保证曲线在高倍缩放下仍较清晰
+    const dpr = 2;
     canvas.width = dims.w * dpr;
     canvas.height = dims.h * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, dims.w, dims.h);
-    if (!curves) return;
+    if (!curves || hideAll) return;
     ctx.lineWidth = 1.4;
     ctx.globalAlpha = 0.95;
     for (const curve of curves) {
+      if (visibleMap[curve.key] === false) continue;
       const points = curve.points ?? [];
       if (points.length < 2) continue;
       ctx.strokeStyle = curve.color;
@@ -93,50 +111,121 @@ export default function LayersView({ task, sampleId, sample, result, running, ru
       });
       ctx.stroke();
     }
-  }, [curves, dims]);
+  }, [curves, dims, visibleMap, hideAll]);
 
-  return (
-    <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
-      {/* 左：查看器 + 快捷切片缩略图行 */}
-      <div>
-        <div className="h-[58vh] min-h-[400px]">
-          <ImageViewer
-            baseSrc={bscanUrl}
-            loading={running}
-            persistKey={task ? `${task.id}-${sampleId}` : undefined}
-            stageExtra={bscanUrl && <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />}
-            hint={
-              result
-                ? `当前叠加的是第 ${y + 1} 张 B-scan（体数据行 y=${y}）上的 6 条边界`
-                : '尚未运行推理 — 运行后可浏览任意 B-scan 并叠加对应边界曲线'
-            }
-            emptyText={!sampleId ? '暂无样本' : 'B-scan 加载失败或后端未就绪'}
-            onBaseLoad={setDims}
-          />
+  const metrics = result?.metrics ?? [];
+
+  const canvas = (
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      <div className="min-h-0 flex-1">
+        <ImageViewer
+          baseSrc={bscanUrl}
+          loading={running}
+          persistKey={task ? `${task.id}-${sampleId}` : undefined}
+          stageExtra={
+            bscanUrl && <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
+          }
+          statusBadges={
+            <>
+              <span className="rounded-full border border-white/15 bg-black/70 px-2.5 py-0.5 text-[11px] tabular-nums text-slate-200 backdrop-blur-sm">
+                B-scan {y + 1}/400 · y={y}
+              </span>
+              {hideAll && (
+                <span className="rounded-full border border-amber-400/40 bg-amber-950/85 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-sm">
+                  已隐藏曲线 (V)
+                </span>
+              )}
+            </>
+          }
+          emptyText={!sampleId ? '暂无样本' : 'B-scan 加载失败或后端未就绪'}
+          onBaseLoad={setDims}
+        />
+      </div>
+
+      {/* 底部快捷代表切片条 */}
+      {sampleId && (
+        <div className="flex shrink-0 items-center justify-center gap-2 overflow-x-auto pb-0.5">
+          {QUICK_JUMPS.map(jumpY => {
+            const n = jumpY + 1;
+            const active = jumpY === y;
+            return (
+              <button
+                key={jumpY}
+                type="button"
+                onClick={() => setY(jumpY)}
+                title={`跳到第 ${n} 张 B-scan`}
+                className={`relative h-14 w-10 shrink-0 overflow-hidden rounded-lg border-2 bg-[#06090f] transition ${
+                  active ? 'border-blue-500 ring-1 ring-blue-400/40' : 'border-white/10 opacity-60 hover:opacity-100'
+                }`}
+              >
+                <img
+                  src={`/data/samples/${sampleId}/vol/${String(n).padStart(3, '0')}.jpg`}
+                  alt={`B-scan ${n}`}
+                  draggable={false}
+                  className="h-full w-full object-cover"
+                />
+                <span className="absolute inset-x-0 bottom-0 bg-black/70 text-center text-[10px] leading-4 tabular-nums text-slate-200">
+                  {n}
+                </span>
+              </button>
+            );
+          })}
         </div>
-        {result && (
-          <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-            {QUICK_JUMPS.map(jumpY => {
-              const n = jumpY + 1;
+      )}
+    </div>
+  );
+
+  const inspector = (
+    <>
+      <div className="ws-card space-y-3 p-3.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-slate-300">层边界浏览</h3>
+          <button
+            type="button"
+            onClick={() => setCurvesHidden(prev => !prev)}
+            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition ${
+              hideAll ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200'
+            }`}
+          >
+            {hideAll ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+            {hideAll ? '已隐藏' : '原图(V)'}
+          </button>
+        </div>
+
+        <Slider
+          label="B-scan 切片 (← / →)"
+          min={0}
+          max={399}
+          value={y}
+          onChange={setY}
+          disabled={!result}
+          format={value => `第 ${value + 1} 张 / 400`}
+          dark
+        />
+
+        {curves?.length > 0 && (
+          <div className="space-y-1 border-t border-white/[0.08] pt-2.5">
+            {curves.map(curve => {
+              const on = visibleMap[curve.key] !== false;
               return (
                 <button
-                  key={jumpY}
+                  key={curve.key}
                   type="button"
-                  onClick={() => setY(jumpY)}
-                  title={`跳到 B-scan ${n}`}
-                  className={`relative h-16 w-11 shrink-0 overflow-hidden rounded-lg border-2 bg-[#0b0f14] transition ${
-                    jumpY === y ? 'border-blue-500' : 'border-transparent opacity-50 hover:opacity-90'
-                  }`}
+                  onClick={() => setVisibleMap(prev => ({ ...prev, [curve.key]: prev[curve.key] === false }))}
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition hover:bg-white/[0.05]"
                 >
-                  <img
-                    src={`/data/samples/${sampleId}/vol/${String(n).padStart(3, '0')}.jpg`}
-                    alt={`B-scan ${n}`}
-                    draggable={false}
-                    className="h-full w-full object-cover"
-                  />
-                  <span className="absolute inset-x-0 bottom-0 bg-black/60 text-center text-[10px] leading-4 tabular-nums text-slate-200">
-                    {n}
+                  <span className="flex items-center gap-2">
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: curve.color, opacity: on ? 1 : 0.25 }}
+                    />
+                    <span className={on ? 'text-slate-200' : 'text-slate-500 line-through'}>{curve.name}</span>
                   </span>
+                  {on ? (
+                    <Eye className="h-3.5 w-3.5 text-slate-400" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5 text-slate-600" />
+                  )}
                 </button>
               );
             })}
@@ -144,38 +233,38 @@ export default function LayersView({ task, sampleId, sample, result, running, ru
         )}
       </div>
 
-      {/* 右：控制侧栏（layers 无掩膜透明度条） */}
-      <aside className="space-y-4">
-        <SampleInfoCard sample={sample} />
-        <InferenceCard onRun={onRun} running={running} disabled={!sampleId} error={runError} result={result} />
+      <VersionPanel
+        editableTask={false}
+        models={models}
+        model={model}
+        onModelChange={onModelChange}
+        onReload={onReload}
+        running={running}
+        result={result}
+        error={runError}
+      />
 
-        <div className="card space-y-4 p-4">
-          <h3 className="text-sm font-semibold text-slate-700">边界浏览</h3>
-          <Slider
-            label="B-scan 切片"
-            min={0}
-            max={399}
-            value={y}
-            onChange={setY}
-            disabled={!result}
-            format={value => `第 ${value + 1} 张 / 400`}
-          />
-          {curves?.length > 0 && (
-            <ul className="space-y-1.5 border-t border-slate-100 pt-3">
-              {curves.map(curve => (
-                <li key={curve.key} className="flex items-center gap-2 text-xs text-slate-600">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: curve.color }} />
-                  {curve.name}
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className="text-xs leading-relaxed text-slate-400">
-            图像与标注一一对应：显示的是体数据在行 y={y}
-            处的切面（第 {y + 1} 张 B-scan），曲线为 6 条层边界在这一行的深度位置。
-          </p>
+      {metrics.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-xs font-semibold text-slate-400">平均深度指标</h3>
+          <div className="grid grid-cols-2 gap-2">
+            {metrics.map(metric => (
+              <MetricCard key={metric.key} label={metric.label} value={metric.value} unit={metric.unit} dark />
+            ))}
+          </div>
         </div>
-      </aside>
-    </div>
+      )}
+
+      <SampleInfoCard sample={sample} dark />
+    </>
+  );
+
+  return (
+    <WorkspaceSplit
+      canvas={canvas}
+      inspector={inspector}
+      inspectorOpen={inspectorOpen}
+      onCloseInspector={onCloseInspector}
+    />
   );
 }

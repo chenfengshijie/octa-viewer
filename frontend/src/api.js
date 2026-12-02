@@ -47,8 +47,12 @@ export const fetchTasks = () => request('/api/tasks');
 /** 获取样本列表 @returns {Promise<{samples: Array}>} */
 export const fetchSamples = () => request('/api/samples');
 
-/** 获取模型列表 @returns {Promise<{models: Array}>} */
-export const fetchModels = () => request('/api/models');
+/**
+ * 获取模型列表（按任务过滤：只返回支持该任务的模型）
+ * @param {string} [taskId] 任务 id；不传则返回全部
+ * @returns {Promise<{models: Array}>}
+ */
+export const fetchModels = taskId => request(`/api/models${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''}`);
 
 /**
  * 运行推理
@@ -139,3 +143,18 @@ export function saveAnnotation(sampleId, taskId, payload) {
 /** 删除我的标注版本（恢复原始 GT） */
 export const deleteAnnotation = (sampleId, taskId) =>
   request(`/api/annotations/${sampleId}/${taskId}`, { method: 'DELETE' });
+
+// ---------------------------------------------------------------- 标注进度
+/**
+ * 当前用户在指定任务下的各样本状态：{items: {sid: {edited, done, updated_at, done_at}}}
+ */
+export const fetchProgress = taskId => request(`/api/progress/${taskId}`);
+
+/** 标记 / 取消标记样本为已完成 */
+export function setSampleDone(taskId, sampleId, done) {
+  return request(`/api/progress/${taskId}/${sampleId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ done }),
+  });
+}

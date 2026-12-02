@@ -1,48 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Eye, EyeOff, Sparkles } from 'lucide-react';
 import { saveAnnotation } from '../../api.js';
-import { useAuth } from '../../auth.jsx';
-import AnnotationCard from '../annotation/AnnotationCard.jsx';
-import CanvasToolbar from '../annotation/CanvasToolbar.jsx';
-import PaintLayer from '../annotation/PaintLayer.jsx';
-import { loadMaskFromUrl, useMaskEditor } from '../annotation/useMaskEditor.js';
-import useSpaceHold from '../annotation/useSpaceHold.js';
-import useMediaQuery, { useCoarsePointer } from '../../hooks/useMediaQuery.js';
-import ClassChips from '../ClassChips.jsx';
+import useMediaQuery from '../../hooks/useMediaQuery.js';
 import ImageViewer from '../ImageViewer.jsx';
-import InferenceCard from '../InferenceCard.jsx';
 import MetricCard from '../MetricCard.jsx';
 import SampleInfoCard from '../SampleInfoCard.jsx';
 import Slider from '../Slider.jsx';
-
-const DEFAULT_OPACITY = 0.7;
-const DEFAULT_BRUSH = 16;
+import WorkspaceSplit from '../WorkspaceSplit.jsx';
+import CanvasToolbar from '../annotation/CanvasToolbar.jsx';
+import PaintLayer from '../annotation/PaintLayer.jsx';
+import VersionPanel from '../annotation/VersionPanel.jsx';
+import useAnnotationShortcuts from '../annotation/useAnnotationShortcuts.js';
+import { loadMaskFromUrl, useMaskEditor } from '../annotation/useMaskEditor.js';
+import useSpaceHold from '../annotation/useSpaceHold.js';
 
 /**
- * 分割类任务共用视图（vessel / faz）：输入 en-face 投影图，
- * 推理后叠加掩膜层，支持类别开关 + 全局不透明度 + 量化指标。
- * 登录用户可进入画笔编辑模式：按类别绘制/擦除掩膜，保存为自己的标注版本
- * （首次保存自动从 GT fork，见后端 annotations.py）。
- * 编辑态视觉分层：当前画笔类别全量不透明度 + 外缘描边，其余类别按 DIM_RATIO 弱化；
- * 同时左列变为左右分屏，右侧为 OCT 结构投影（proj_oct.png）只读镜像面板，
- * 实时同步主视图缩放平移并叠加当前类别掩膜，便于与真实结构对照。
- *
- * @param {{
- *   task: {id: string, name: string, classes?: Array<{key: string, name: string, color: string}>},
- *   sampleId: string,
- *   sample: object|null,
- *   result: object|null,  // POST /api/infer 结果
- *   running: boolean,
- *   runId: number,        // 每次推理自增，用于复位内部状态
- *   runError: string|null,
- *   onRun: () => void,
- *   user: object|null,          // 当前登录用户
- *   viewing: string,            // 当前查看版本：'' = 原始 GT，否则用户名
- *   annotators: Array,          // 标注版本列表
- *   myVersion: boolean,         // 我是否有已保存的版本
- *   onViewChange: (name: string) => void,
- *   onSaved: () => void,        // 保存成功后由 Task 刷新版本并重新推理
- *   onDeleteVersion: () => void, // 删除我的版本（恢复原始 GT），由 Task 实现并刷新
- * }} props
+ * 分割类任务工作台视图（vessel / faz）：
+ * - 登录用户进入样本自动加载掩膜并直接进入编辑态（零点击开始画）
+ * - 默认单画布；按 O 原位切换 OCTA <-> OCT 底图，分屏对照按需开关并记忆
+ * - 统一画布底部悬浮工具栏（桌面与 iPad 一致）：画笔 / 橡皮(支持擦除全部类) / 套索 / 油漆桶 / 拖动 / 隐藏掩膜(V)
+ * - 合并右侧「类别与图层」检查器，减少重复卡片与鼠标往返
  */
 export default function SegmentationView({
   task,
@@ -50,9 +27,12 @@ export default function SegmentationView({
   sample,
   result,
   running,
-  runId,
+  loadVersion,
   runError,
-  onRun,
+  models,
+  model,
+  onModelChange,
+  onReload,
   user,
   viewing,
   annotators,
@@ -60,47 +40,174 @@ export default function SegmentationView({
   onViewChange,
   onSaved,
   onDeleteVersion,
+  onOpenAuth,
+  prefs,
+  onPrefsChange,
+  sessionRef,
+  onSessionState,
+  inspectorOpen,
+  onCloseInspector,
+  showToast,
 }) {
-  const [active, setActive] = useState({}); // 类别 key → 是否显示（未命中默认开启）
-  const [opacity, setOpacity] = useState(DEFAULT_OPACITY);
-  const [dims, setDims] = useState(null); // 底图原始像素尺寸（= 掩膜逻辑坐标）
-  const [mainView, setMainView] = useState(null); // 主视图当前缩放平移（编辑态对照面板同步用）
+  const [active, setActive] = useState({}); // 类别 key -> 是否显示（未命中默认开启）
+  const [dims, setDims] = useState(null);
+  const [mainView, setMainView] = useState(null);
+  const [maskToggleHidden, setMaskToggleHidden] = useState(false); // 点击工具栏眼睛切换的隐藏态
+  const [showOutline, setShowOutline] = useState(true);
 
-  // ---- 标注编辑状态 ----
   const editor = useMaskEditor();
   const [editing, setEditing] = useState(false);
-  const [initing, setIniting] = useState(false); // 进入编辑时加载掩膜中
-  const [tool, setTool] = useState('brush');
-  const [brushSize, setBrushSize] = useState(DEFAULT_BRUSH);
-  const [paintClass, setPaintClass] = useState(null); // 画笔目标类别
+  const [initing, setIniting] = useState(false);
+  const [paintClass, setPaintClass] = useState(() => task.classes?.[0]?.key ?? null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
-  const spaceHeld = useSpaceHold(editing && tool !== 'pan'); // 按住空格临时切换为平移
-  const coarse = useCoarsePointer(); // 触屏设备：悬浮工具栏 + 触屏版提示文案
-  const wideSplit = useMediaQuery('(min-width: 1024px)'); // ≥lg 才能并排双视图（OCTA|OCT 分屏）
-  const [pane, setPane] = useState('octa'); // 窄屏编辑态单视图切换：octa = 标注主视图，oct = 结构对照
-  const viewerAreaRef = useRef(null); // 进入编辑时滚动到可视区（工具栏贴着画布底，不能在折叠线以下）
 
-  // 触屏进入编辑：任务头卡 + 模型卡把画布顶到折叠线以下，自动滚过去让画布 + 悬浮工具栏同屏
-  useEffect(() => {
-    if (editing && coarse) viewerAreaRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  }, [editing, coarse]);
-
-  // 每次重新推理后复位开关与透明度
-  useEffect(() => {
-    setActive({});
-    setOpacity(DEFAULT_OPACITY);
-  }, [runId]);
-
+  const wideSplit = useMediaQuery('(min-width: 1024px)');
   const overlayDefs = result?.overlays ?? [];
-  // 推理结果携带类别定义时优先使用，否则回退到任务自带定义
-  const chips = overlayDefs.length
-    ? overlayDefs.map(o => ({ key: o.key, name: o.name, color: o.color }))
-    : task.classes ?? [];
-  const classDefs = task.classes ?? chips; // 编辑时按任务的完整类别集合初始化（含被清空的类）
+  const classDefs = useMemo(() => {
+    if (task.classes?.length) return task.classes;
+    return overlayDefs.map(o => ({ key: o.key, name: o.name, color: o.color }));
+  }, [task.classes, overlayDefs]);
   const metrics = result?.metrics ?? [];
 
-  // 非编辑态：远程掩膜 URL 叠加层；编辑态：工作掩膜由 PaintLayer 渲染
+  const imgDims = dims ?? { w: 400, h: 400 };
+  const tool = prefs.tool;
+  const brushSize = prefs.brushSize;
+  const opacity = prefs.opacity;
+  const eraseAll = prefs.eraseAll;
+  const splitView = prefs.splitView;
+  const baseMode = prefs.baseMode;
+  const subModeErase = prefs.subModeErase;
+
+  // 当前视图是否可编辑：已登录、已加载结果、且未在只读查看他人版本或已保存个人版本时只读看原始 GT
+  const canEdit = Boolean(
+    user &&
+      result &&
+      !running &&
+      (myVersion ? viewing === user.username : !viewing || viewing === user.username),
+  );
+
+  // 保存当前加载版本对应的掩膜到编辑器；仅在 loadVersion / canEdit 变化时运行，保存后的静默刷新不触发
+  const initSeqRef = useRef(0);
+  const loadedSignatureRef = useRef('');
+  const overlayDefsRef = useRef(overlayDefs);
+  overlayDefsRef.current = overlayDefs;
+
+  const initEditorFromOverlays = useCallback(async () => {
+    const seq = ++initSeqRef.current;
+    setEditing(true);
+    setIniting(true);
+    setSaveError(null);
+    editor.reset(imgDims.w, imgDims.h);
+    const defs = overlayDefsRef.current;
+    const loaded = await Promise.all(
+      classDefs.map(async c => {
+        const def = defs.find(o => o.key === c.key);
+        const mask = await loadMaskFromUrl(def?.mask_url, imgDims.w, imgDims.h);
+        return [c.key, mask];
+      }),
+    );
+    if (seq !== initSeqRef.current) return;
+    for (const [key, mask] of loaded) {
+      editor.setMask(key, mask, { silent: true });
+    }
+    editor.markClean();
+    setPaintClass(prev => (prev && classDefs.some(c => c.key === prev) ? prev : classDefs[0]?.key ?? null));
+    setIniting(false);
+  }, [classDefs, editor, imgDims.w, imgDims.h]);
+
+  useEffect(() => {
+    if (!canEdit) {
+      loadedSignatureRef.current = '';
+      setEditing(false);
+      setIniting(false);
+      return;
+    }
+    const sig = `${loadVersion}:${imgDims.w}x${imgDims.h}`;
+    if (loadedSignatureRef.current === sig) return;
+    loadedSignatureRef.current = sig;
+    initEditorFromOverlays();
+  }, [canEdit, loadVersion, imgDims.w, imgDims.h, initEditorFromOverlays]);
+
+  // 切换样本/版本加载后恢复默认可见性
+  useEffect(() => {
+    setActive({});
+    setMaskToggleHidden(false);
+  }, [loadVersion]);
+
+  /** 保存全类别掩膜 */
+  const handleSave = useCallback(
+    async ({ silent = false, skipRefresh = false } = {}) => {
+      if (!editing || saving) return false;
+      if (!editor.isDirty()) return true;
+      setSaving(true);
+      setSaveError(null);
+      try {
+        const masks = {};
+        for (const c of classDefs) masks[c.key] = editor.exportMask(c.key);
+        await saveAnnotation(sampleId, task.id, { masks });
+        editor.markClean();
+        await onSaved?.({ silent, skipRefresh });
+        return true;
+      } catch (err) {
+        setSaveError(err.message);
+        if (!silent) showToast?.(`保存失败：${err.message}`, 'error', 3200);
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [editing, saving, editor, classDefs, sampleId, task.id, onSaved, showToast],
+  );
+
+  // 注册自动保存句柄 + 上报会话状态给 Task 顶栏
+  useEffect(() => {
+    sessionRef.current = {
+      isDirty: () => editing && editor.isDirty(),
+      save: handleSave,
+    };
+  }, [sessionRef, editing, editor, handleSave]);
+
+  useEffect(() => {
+    onSessionState?.({
+      dirty: editing && editor.dirty,
+      saving,
+      editing: editing && !initing,
+      error: saveError,
+    });
+  }, [onSessionState, editing, initing, editor.dirty, saving, saveError]);
+
+  const selectPaintClass = useCallback(key => {
+    setPaintClass(key);
+    setActive(prev => ({ ...prev, [key]: true }));
+  }, []);
+
+  const toggleClassVisible = useCallback(key => {
+    setActive(prev => ({ ...prev, [key]: prev[key] === false }));
+  }, []);
+
+  const spaceHeld = useSpaceHold(editing && !initing && tool !== 'pan');
+
+  const { peekHide, altHeld } = useAnnotationShortcuts({
+    editing: editing && !initing,
+    tool,
+    onToolChange: next => onPrefsChange({ tool: next }),
+    brushSize,
+    onBrushSizeChange: next => onPrefsChange({ brushSize: next }),
+    classes: classDefs,
+    onSelectClass: selectPaintClass,
+    onToggleEraseAll: () => onPrefsChange(prev => ({ ...prev, eraseAll: !prev.eraseAll })),
+    onToggleBase: () => onPrefsChange(prev => ({ ...prev, baseMode: prev.baseMode === 'oct' ? 'octa' : 'oct' })),
+    onUndo: () => editor.undo(),
+    onRedo: () => editor.redo(),
+    onSave: () => handleSave({ silent: false }),
+    enableMaskPeek: true,
+  });
+
+  const masksHidden = peekHide || maskToggleHidden;
+  const effectiveSubModeErase = altHeld ? !subModeErase : subModeErase;
+
+  // 非编辑态远程掩膜叠加
   const overlays = overlayDefs.map(o => ({
     key: o.key,
     src: o.mask_url,
@@ -109,291 +216,343 @@ export default function SegmentationView({
     opacity,
   }));
 
-  const imgDims = dims ?? { w: 400, h: 400 };
+  // 编辑态工作掩膜（尊重每类的可见性开关）
   const paintEntries = classDefs
-    .filter(c => editor.getMask(c.key))
+    .filter(c => active[c.key] !== false && editor.getMask(c.key))
     .map(c => ({ key: c.key, data: editor.getMask(c.key), color: c.color }));
+  const visibleKeys = paintEntries.map(e => e.key);
 
-  // 对照面板 entry：仅当前画笔类别（与主视图当前类别同款渲染：全量 alpha + 描边）
-  const refDef = editing && paintClass ? classDefs.find(c => c.key === paintClass) : null;
+  const refDef = paintClass ? classDefs.find(c => c.key === paintClass) : null;
   const refData = refDef ? editor.getMask(refDef.key) : null;
   const refEntry = refDef && refData ? { key: refDef.key, data: refData, color: refDef.color } : null;
 
-  /** 进入编辑：按当前展示版本的掩膜初始化工作掩膜 */
-  const startEditing = async () => {
-    setEditing(true);
-    setIniting(true);
-    setSaveError(null);
-    editor.reset(imgDims.w, imgDims.h);
-    await Promise.all(
-      classDefs.map(async c => {
-        const def = overlayDefs.find(o => o.key === c.key);
-        editor.setMask(c.key, await loadMaskFromUrl(def?.mask_url, imgDims.w, imgDims.h));
-      }),
-    );
-    editor.markClean(); // 初始加载不算修改
-    setPaintClass(prev => prev ?? classDefs[0]?.key ?? null);
-    setIniting(false);
-  };
+  const primarySrc = sampleId
+    ? `/data/samples/${sampleId}/${baseMode === 'oct' ? 'proj_oct.png' : 'proj_octa.png'}`
+    : null;
+  const mirrorSrc = sampleId
+    ? `/data/samples/${sampleId}/${baseMode === 'oct' ? 'proj_octa.png' : 'proj_oct.png'}`
+    : null;
 
-  /** 退出编辑：有未保存更改时确认放弃 */
-  const stopEditing = () => {
-    if (editor.dirty && !window.confirm('有未保存的修改，确定放弃并退出编辑？')) return;
-    setEditing(false);
-    editor.reset(0, 0);
-  };
+  const showSideBySide = splitView && wideSplit && Boolean(sampleId);
 
-  /** 保存：全类别导出为 base64 PNG（清空的类别传 null = 删除该类掩膜） */
-  const handleSave = async () => {
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const masks = {};
-      for (const c of classDefs) masks[c.key] = editor.exportMask(c.key);
-      await saveAnnotation(sampleId, task.id, { masks });
-      editor.markClean();
-      onSaved?.();
-    } catch (err) {
-      setSaveError(err.message);
-    } finally {
-      setSaving(false);
+  // 画布右上角轻量状态徽标（绝不遮挡顶部缩放条与底部悬浮工具栏）
+  const statusBadges = (
+    <>
+      {masksHidden && (
+        <span className="rounded-full border border-amber-400/40 bg-amber-950/85 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-sm">
+          已隐藏掩膜 (V)
+        </span>
+      )}
+      {baseMode === 'oct' && (
+        <span className="rounded-full border border-cyan-400/40 bg-cyan-950/85 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200 backdrop-blur-sm">
+          底图：OCT 结构 (O 切回)
+        </span>
+      )}
+      {editing && !initing && tool === 'eraser' && eraseAll && classDefs.length > 1 && (
+        <span className="rounded-full border border-amber-400/40 bg-amber-950/85 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-sm">
+          橡皮：擦除全部类别 (A)
+        </span>
+      )}
+      {editing && !initing && (tool === 'lasso' || tool === 'bucket') && effectiveSubModeErase && (
+        <span className="rounded-full border border-red-400/40 bg-red-950/85 px-2.5 py-0.5 text-[11px] font-medium text-red-200 backdrop-blur-sm">
+          {tool === 'lasso' ? '套索擦除' : '油漆桶擦除'}
+          {eraseAll && classDefs.length > 1 ? ' · 全部类' : ''}
+        </span>
+      )}
+      {editing && initing && (
+        <span className="rounded-full border border-white/15 bg-black/70 px-2.5 py-0.5 text-[11px] text-slate-300 backdrop-blur-sm">
+          加载掩膜中…
+        </span>
+      )}
+    </>
+  );
+
+  // 类名对应的密度指标（用于在类别行内直接显示）
+  const metricByClass = useMemo(() => {
+    const map = {};
+    for (const m of metrics) {
+      if (m.key?.endsWith('_density')) {
+        map[m.key.replace('_density', '')] = m;
+      }
     }
-  };
+    return map;
+  }, [metrics]);
 
-  /** 选择画笔类别时自动点亮其可见性，保证画了就能看到 */
-  const selectPaintClass = key => {
-    setPaintClass(key);
-    setActive(prev => ({ ...prev, [key]: true }));
-  };
-
-  const disabledReason = !user
-    ? '请先登录或注册，即可编辑标注'
-    : viewing && viewing !== user.username
-      ? `正在查看 ${viewing} 的版本（只读），切换版本后可编辑`
-      : !result
-        ? '请先运行推理，加载标注后再编辑'
-        : null;
-
-  return (
-    <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
-      {/* 左：影像查看器（黑底）。宽屏编辑态为左右分屏（OCTA 主视图 + OCT 同步对照）；
-          窄屏只显示当前 pane，顶部悬浮切换按钮 */}
-      <div
-        ref={viewerAreaRef}
-        className={
-          editing
-            ? 'relative grid h-viewer min-h-[420px] grid-cols-1 grid-rows-[minmax(0,1fr)] gap-3 scroll-mt-14 lg:grid-cols-2'
-            : 'relative h-viewer min-h-[420px] scroll-mt-14'
-        }
-      >
-        <div className={editing && !wideSplit && pane === 'oct' ? 'hidden' : 'h-full'}>
-          <ImageViewer
-            baseSrc={sampleId ? `/data/samples/${sampleId}/proj_octa.png` : null}
-            overlays={editing ? [] : overlays}
-            loading={running}
-            paintMode={editing && tool !== 'pan' && !spaceHeld}
-            persistKey={task ? `${task.id}-${sampleId}` : undefined}
-            onViewChange={setMainView}
-            stageExtra={
-              editing && (
-                <PaintLayer
-                  dims={imgDims}
-                  entries={paintEntries}
-                  version={editor.version}
-                  opacity={opacity}
-                  editing={!initing && !spaceHeld}
-                  tool={tool}
-                  brushSize={brushSize}
-                  activeKey={paintClass}
-                  editor={editor}
-                  showOutline
-                  cursorColor={classDefs.find(c => c.key === paintClass)?.color}
-                  onUndo={() => editor.undo()}
-                  onRedo={() => editor.redo()}
-                  onBrushSizeChange={setBrushSize}
-                />
-              )
-            }
-            hint={
-              editing
-                ? initing
-                  ? '正在加载掩膜…'
-                  : coarse
-                    ? `画笔编辑中：${classDefs.find(c => c.key === paintClass)?.name ?? '-'}（单指/笔绘制 · 双指平移 · 捏合缩放）`
-                    : `画笔编辑中：${classDefs.find(c => c.key === paintClass)?.name ?? '-'}（滚轮缩放 · 空格/右键拖动平移 · [ ] 调笔刷）`
-                : result
-                  ? overlayDefs.length
-                    ? undefined
-                    : '推理完成，但未返回叠加层'
-                  : sampleId
-                    ? '尚未运行推理 — 结果叠加层将显示在此'
-                    : undefined
-            }
-            emptyText={sampleId ? '影像加载失败或后端未就绪' : '暂无样本'}
-            onBaseLoad={setDims}
-          />
-        </div>
-
-        {/* 右半：OCT 结构投影对照，完全镜像主视图缩放平移，只叠加当前画笔类别 */}
-        {editing && mainView && (
-          <div className={editing && !wideSplit && pane === 'octa' ? 'hidden' : 'h-full'}>
-            <ImageViewer
-              baseSrc={`/data/samples/${sampleId}/proj_oct.png`}
-              mirror
-              viewOverride={mainView}
-              hint="OCT 结构投影 · 与左侧标注同步对照"
-              stageExtra={
-                refEntry && (
-                  /* proj_oct.png 与 proj_octa.png 同源自同一 体数据，尺寸一致，掩膜逻辑坐标可直接复用 */
-                  <PaintLayer
-                    dims={imgDims}
-                    entries={[refEntry]}
-                    version={editor.version}
-                    opacity={opacity}
-                    editing={false}
-                    tool="pan"
-                    brushSize={brushSize}
-                    activeKey={refEntry.key}
-                    showOutline
-                  />
-                )
-              }
-            />
-          </div>
-        )}
-
-        {/* 窄屏编辑态：OCTA / OCT 单视图切换（宽屏保持左右分屏，不显示）。
-            top-16 让开左上角的缩放 HUD（390px 窄屏两者会重叠） */}
-        {editing && !wideSplit && (
-          <div className="absolute left-1/2 top-16 z-20 flex -translate-x-1/2 rounded-xl border border-white/10 bg-black/60 p-1 backdrop-blur-sm">
-            {[
-              ['octa', 'OCTA 标注'],
-              ['oct', 'OCT 对照'],
-            ].map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setPane(key)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  pane === key ? 'bg-white/90 text-slate-900' : 'text-slate-300'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* 触屏悬浮标注工具栏：撤销/工具/笔刷/类别/保存（触屏设备没有键盘快捷键，
-            右侧栏在画布视口之外，必须把高频操作放到手边） */}
-        <CanvasToolbar
-          visible={editing && coarse && !initing}
-          tool={tool}
-          onToolChange={setTool}
-          brushSize={brushSize}
-          onBrushSizeChange={setBrushSize}
-          canUndo={editor.canUndo}
-          canRedo={editor.canRedo}
-          onUndo={() => editor.undo()}
-          onRedo={() => editor.redo()}
-          classes={classDefs.length > 1 ? classDefs : null}
-          activeClass={paintClass}
-          onClassChange={selectPaintClass}
-          dirty={editor.dirty}
-          saving={saving}
-          onSave={handleSave}
+  const canvas = (
+    <div
+      className={`relative grid min-h-0 flex-1 gap-2.5 ${
+        showSideBySide ? 'grid-cols-2' : 'grid-cols-1'
+      }`}
+    >
+      {/* 主标注画布 */}
+      <div className="min-h-0 min-w-0">
+        <ImageViewer
+          baseSrc={primarySrc}
+          overlays={editing ? [] : overlays}
+          hideOverlays={masksHidden}
+          loading={running}
+          paintMode={editing && !initing && tool !== 'pan' && !spaceHeld}
+          persistKey={task ? `${task.id}-${sampleId}` : undefined}
+          onViewChange={setMainView}
+          toolbarInset
+          statusBadges={statusBadges}
+          stageExtra={
+            editing && (
+              <PaintLayer
+                dims={imgDims}
+                entries={paintEntries}
+                version={editor.version}
+                opacity={opacity}
+                hideMasks={masksHidden}
+                editing={!initing && !spaceHeld}
+                tool={tool}
+                brushSize={brushSize}
+                activeKey={paintClass}
+                allKeys={visibleKeys.length ? visibleKeys : classDefs.map(c => c.key)}
+                eraseAll={eraseAll}
+                subModeErase={effectiveSubModeErase}
+                editor={editor}
+                showOutline={showOutline}
+                cursorColor={classDefs.find(c => c.key === paintClass)?.color}
+              />
+            )
+          }
+          emptyText={sampleId ? '影像加载失败或后端未就绪' : '暂无样本'}
+          onBaseLoad={setDims}
         />
       </div>
 
-      {/* 右：控制 / 指标侧栏 */}
-      <aside className="space-y-4">
-        <SampleInfoCard sample={sample} />
-        <InferenceCard onRun={onRun} running={running} disabled={!sampleId} error={runError} result={result} />
+      {/* 按需开启的分屏对照面板（镜像主视图缩放平移） */}
+      {showSideBySide && mainView && (
+        <div className="min-h-0 min-w-0">
+          <ImageViewer
+            baseSrc={mirrorSrc}
+            overlays={editing ? [] : overlays}
+            hideOverlays={masksHidden}
+            mirror
+            viewOverride={mainView}
+            statusBadges={
+              <span className="rounded-full border border-white/15 bg-black/70 px-2.5 py-0.5 text-[11px] text-slate-300 backdrop-blur-sm">
+                {baseMode === 'oct' ? 'OCTA 血流对照' : 'OCT 结构对照'}
+              </span>
+            }
+            stageExtra={
+              editing &&
+              refEntry && (
+                <PaintLayer
+                  dims={imgDims}
+                  entries={[refEntry]}
+                  version={editor.version}
+                  opacity={opacity}
+                  hideMasks={masksHidden}
+                  editing={false}
+                  tool="pan"
+                  brushSize={brushSize}
+                  activeKey={refEntry.key}
+                  showOutline={showOutline}
+                />
+              )
+            }
+          />
+        </div>
+      )}
 
-        <AnnotationCard
-          user={user}
-          editing={editing}
-          onToggleEditing={() => (editing ? stopEditing() : startEditing())}
-          tool={tool}
-          onToolChange={setTool}
-          brushSize={brushSize}
-          onBrushSizeChange={setBrushSize}
-          canUndo={editor.canUndo}
-          canRedo={editor.canRedo}
-          onUndo={() => editor.undo()}
-          onRedo={() => editor.redo()}
-          dirty={editor.dirty}
-          saving={saving}
-          onSave={handleSave}
-          onDiscard={() => startEditing()} // 重新从当前版本加载，即放弃修改
-          onResetToGt={onDeleteVersion}
-          myVersion={myVersion}
-          viewing={viewing ?? ''}
-          annotators={annotators}
-          onViewChange={onViewChange}
-          targetLabel={
-            editing
-              ? `画笔类别：${classDefs.find(c => c.key === paintClass)?.name ?? '-'} · 底图 ${imgDims.w}×${imgDims.h}`
-              : null
-          }
-          extraDisabledReason={disabledReason}
-          error={saveError}
-        />
+      {/* 桌面与 iPad 统一的底部悬浮工具栏 */}
+      <CanvasToolbar
+        visible={Boolean(sampleId && !running)}
+        editing={editing && !initing}
+        tool={tool}
+        onToolChange={next => onPrefsChange({ tool: next })}
+        brushSize={brushSize}
+        onBrushSizeChange={next => onPrefsChange({ brushSize: next })}
+        eraseAll={eraseAll}
+        onToggleEraseAll={() => onPrefsChange(prev => ({ ...prev, eraseAll: !prev.eraseAll }))}
+        subModeErase={subModeErase}
+        effectiveSubModeErase={effectiveSubModeErase}
+        onSubModeEraseChange={next => onPrefsChange({ subModeErase: next })}
+        canUndo={editor.canUndo}
+        canRedo={editor.canRedo}
+        onUndo={() => editor.undo()}
+        onRedo={() => editor.redo()}
+        classes={classDefs.length > 1 ? classDefs : null}
+        activeClass={paintClass}
+        onClassChange={selectPaintClass}
+        masksHidden={masksHidden}
+        onToggleMasksHidden={() => setMaskToggleHidden(prev => !prev)}
+        baseMode={baseMode}
+        onToggleBaseMode={() =>
+          onPrefsChange(prev => ({ ...prev, baseMode: prev.baseMode === 'oct' ? 'octa' : 'oct' }))
+        }
+        splitView={splitView}
+        onToggleSplitView={() => onPrefsChange(prev => ({ ...prev, splitView: !prev.splitView }))}
+        showSplitToggle={wideSplit}
+        dirty={editor.dirty}
+        saving={saving}
+        onSave={() => handleSave({ silent: false })}
+      />
+    </div>
+  );
 
-        {/* 画笔目标类别选择（编辑态，多类别任务） */}
-        {editing && !initing && classDefs.length > 1 && (
-          <div className="card space-y-2.5 p-4">
-            <h3 className="text-sm font-semibold text-slate-700">画笔类别</h3>
-            <div className="flex flex-wrap gap-1.5">
-              {classDefs.map(c => (
-                <button
+  const inspector = (
+    <>
+      {/* 合并后的「类别与图层」卡片：点击切换画笔类别，右侧小眼睛独立切换可见性 */}
+      {classDefs.length > 0 && (
+        <div className="ws-card space-y-3 p-3.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-slate-300">
+              {classDefs.length > 1 ? '画笔类别与图层' : '掩膜图层'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setMaskToggleHidden(prev => !prev)}
+              title="按住 V 也可临时隐藏全部掩膜"
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition ${
+                masksHidden
+                  ? 'bg-amber-500/20 text-amber-300'
+                  : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200'
+              }`}
+            >
+              {masksHidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+              {masksHidden ? '已隐藏' : '原图(V)'}
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            {classDefs.map((c, idx) => {
+              const isVisible = active[c.key] !== false;
+              const isSelected = editing && paintClass === c.key;
+              const density = metricByClass[c.key];
+              return (
+                <div
                   key={c.key}
-                  type="button"
-                  onClick={() => selectPaintClass(c.key)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                    paintClass === c.key
-                      ? 'border-blue-500 bg-blue-50 text-blue-700'
-                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                  className={`flex items-center gap-1 rounded-lg p-1 transition ${
+                    isSelected
+                      ? 'bg-blue-500/20 ring-1 ring-blue-500/45'
+                      : 'hover:bg-white/[0.05]'
                   }`}
                 >
-                  <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: c.color }} />
-                  {c.name}
-                </button>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => (editing ? selectPaintClass(c.key) : toggleClassVisible(c.key))}
+                    className="flex min-w-0 flex-1 items-center gap-2 px-1.5 py-1 text-left text-xs"
+                  >
+                    {classDefs.length > 1 && <span className="kbd shrink-0">{idx + 1}</span>}
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
+                      style={{ backgroundColor: c.color, opacity: isVisible ? 1 : 0.25 }}
+                    />
+                    <span
+                      className={`truncate font-medium ${
+                        isSelected
+                          ? 'text-blue-200'
+                          : isVisible
+                            ? 'text-slate-200'
+                            : 'text-slate-500 line-through'
+                      }`}
+                    >
+                      {c.name}
+                    </span>
+                    {density && density.value != null && (
+                      <span className="ml-auto shrink-0 text-[10px] tabular-nums text-slate-500">
+                        {density.value}%
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleClassVisible(c.key)}
+                    title={isVisible ? `隐藏 ${c.name}` : `显示 ${c.name}`}
+                    className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition ${
+                      isVisible
+                        ? 'text-slate-400 hover:bg-white/10 hover:text-white'
+                        : 'text-slate-600 hover:bg-white/10 hover:text-slate-300'
+                    }`}
+                  >
+                    {isVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              );
+            })}
           </div>
-        )}
 
-        {chips.length > 0 && (
-          <div className="card space-y-3.5 p-4">
-            <h3 className="text-sm font-semibold text-slate-700">叠加图层</h3>
-            <ClassChips
-              classes={chips}
-              active={active}
-              onToggle={key => setActive(prev => ({ ...prev, [key]: prev[key] === false }))}
-            />
+          <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
             <Slider
-              label={editing ? '当前类别不透明度' : '掩膜不透明度'}
+              label={editing ? '掩膜不透明度' : '叠加不透明度'}
               min={0}
               max={100}
               value={Math.round(opacity * 100)}
-              onChange={value => setOpacity(value / 100)}
+              onChange={value => onPrefsChange({ opacity: value / 100 })}
               format={value => `${value}%`}
+              dark
             />
-          </div>
-        )}
 
-        {metrics.length > 0 && (
-          <div>
-            <h3 className="mb-2.5 text-sm font-semibold text-slate-700">量化指标</h3>
-            <div className="grid grid-cols-2 gap-3">
-              {metrics.map(metric => (
-                <MetricCard key={metric.key} label={metric.label} value={metric.value} unit={metric.unit} />
-              ))}
-            </div>
+            {editing && (
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-slate-500" />
+                  当前类别边界高亮描边
+                </span>
+                <input
+                  type="checkbox"
+                  checked={showOutline}
+                  onChange={event => setShowOutline(event.target.checked)}
+                  className="h-3.5 w-3.5 cursor-pointer accent-blue-500"
+                />
+              </label>
+            )}
           </div>
-        )}
-      </aside>
-    </div>
+        </div>
+      )}
+
+      {/* 标注版本与模型 */}
+      <VersionPanel
+        user={user}
+        editing={editing && !initing}
+        dirty={editor.dirty}
+        saving={saving}
+        myVersion={myVersion}
+        viewing={viewing ?? ''}
+        annotators={annotators}
+        onViewChange={onViewChange}
+        onDiscard={() => {
+          if (editor.dirty && !window.confirm('确定放弃本次未保存的修改？')) return;
+          initEditorFromOverlays();
+        }}
+        onResetToGt={onDeleteVersion}
+        onOpenAuth={onOpenAuth}
+        models={models}
+        model={model}
+        onModelChange={onModelChange}
+        onReload={onReload}
+        running={running}
+        result={result}
+        error={saveError ?? runError}
+        editableTask
+      />
+
+      {/* 量化指标 */}
+      {metrics.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-xs font-semibold text-slate-400">量化指标</h3>
+          <div className="grid grid-cols-2 gap-2">
+            {metrics.map(metric => (
+              <MetricCard key={metric.key} label={metric.label} value={metric.value} unit={metric.unit} dark />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 紧凑样本信息 */}
+      <SampleInfoCard sample={sample} dark />
+    </>
+  );
+
+  return (
+    <WorkspaceSplit
+      canvas={canvas}
+      inspector={inspector}
+      inspectorOpen={inspectorOpen}
+      onCloseInspector={onCloseInspector}
+    />
   );
 }

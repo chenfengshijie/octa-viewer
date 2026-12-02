@@ -1,11 +1,35 @@
 import { Info } from 'lucide-react';
 
 /**
- * 样本信息卡（性别 / 眼别 / 年龄等），无样本时不渲染。
- * @param {{sample: {id: string, disease: string, sex: string, eye: string, age: number}|null}} props
+ * 样本信息卡（性别 / 眼别 / 年龄等）。深色紧凑模式下以标签行呈现，节省右侧检查器空间。
  */
-export default function SampleInfoCard({ sample }) {
+export default function SampleInfoCard({ sample, dark = false }) {
   if (!sample) return null;
+
+  if (dark) {
+    const tags = [sample.disease, sample.sex, sample.eye, `${sample.age}岁`].filter(Boolean);
+    return (
+      <div className="ws-card px-3.5 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+            <Info className="h-3.5 w-3.5 text-blue-400" />
+            <span className="tabular-nums">{sample.id}</span>
+          </span>
+          <div className="flex flex-wrap items-center justify-end gap-1">
+            {tags.map(tag => (
+              <span
+                key={tag}
+                className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-slate-300"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const rows = [
     ['样本编号', sample.id],
     ['分型', sample.disease],

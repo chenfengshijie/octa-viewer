@@ -46,11 +46,14 @@ const viewCache = new Map();
 export default function ImageViewer({
   baseSrc,
   overlays = [],
+  hideOverlays = false,
   loading = false,
   hint,
   emptyText = '暂无影像',
   stageExtra,
   hudExtra,
+  statusBadges,
+  toolbarInset = false,
   onBaseLoad,
   paintMode = false,
   persistKey,
@@ -374,7 +377,7 @@ export default function ImageViewer({
     <ViewerInteractionContext.Provider value={interactionRef.current}>
       <div
         ref={containerRef}
-        className={`relative h-full w-full select-none overflow-hidden rounded-xl bg-[#0b0f14] [-webkit-touch-callout:none] ${
+        className={`relative h-full w-full select-none overflow-hidden rounded-xl border border-white/[0.08] bg-[#06090f] [-webkit-touch-callout:none] ${
           mirror
             ? 'pointer-events-none' // 只读镜像：不接管任何指针/滚轮交互
             : paintMode
@@ -429,7 +432,13 @@ export default function ImageViewer({
               }}
             />
             {overlays.map(overlay => (
-              <MaskOverlay key={overlay.key} src={overlay.src} color={overlay.color} visible={overlay.visible} opacity={overlay.opacity} />
+              <MaskOverlay
+                key={overlay.key}
+                src={overlay.src}
+                color={overlay.color}
+                visible={overlay.visible && !hideOverlays}
+                opacity={overlay.opacity}
+              />
             ))}
             {stageExtra}
           </div>
@@ -485,12 +494,13 @@ export default function ImageViewer({
         </div>
       )}
 
-      {/* 左下角：小地图导航（右下角留给各视图自带的 hudExtra，如 faz3d 的 enface 小地图；镜像面板不显示）。
-          触屏端放大尺寸并上移，给悬浮标注工具栏让位 */}
+      {/* 左下角：小地图导航（有底部悬浮工具栏时自动上移让位） */}
       {showMinimap && !mirror && (
         <div
           data-viewer-hud
-          className="absolute bottom-3 left-3 z-10 rounded-lg border border-white/15 bg-black/60 p-1.5 backdrop-blur-sm coarse:bottom-20"
+          className={`absolute left-3 z-10 rounded-lg border border-white/15 bg-black/70 p-1.5 backdrop-blur-sm ${
+            toolbarInset ? 'bottom-16 coarse:bottom-20' : 'bottom-3 coarse:bottom-20'
+          }`}
           onPointerDown={event => event.stopPropagation()}
         >
           <div
@@ -527,10 +537,21 @@ export default function ImageViewer({
         </div>
       )}
 
+      {/* 右上角：状态徽标（如 OCT 结构底图 / 隐藏掩膜 / 擦除全部类别 / 只读等） */}
+      {statusBadges && !loading && baseSrc && (
+        <div className="pointer-events-none absolute right-3 top-3 z-10 flex flex-wrap justify-end gap-1.5">
+          {statusBadges}
+        </div>
+      )}
+
       {hudExtra}
 
       {hint && !loading && baseSrc && (
-        <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full bg-black/60 px-3 py-1 text-xs text-slate-300 backdrop-blur-sm coarse:bottom-20">
+        <div
+          className={`pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full border border-white/10 bg-black/70 px-3 py-1 text-xs text-slate-300 backdrop-blur-sm ${
+            toolbarInset ? 'bottom-16 coarse:bottom-20' : 'bottom-3 coarse:bottom-20'
+          }`}
+        >
           {hint}
         </div>
       )}

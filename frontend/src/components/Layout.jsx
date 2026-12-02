@@ -1,27 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
-import { NavLink, Outlet } from 'react-router-dom';
+import { NavLink, Outlet, useMatch } from 'react-router-dom';
 import { Activity, Box, CircleDot, Eye, Home, Layers, LogIn, LogOut, RefreshCw, Waypoints } from 'lucide-react';
 import { fetchTasks } from '../api.js';
 import { useAuth } from '../auth.jsx';
 import AuthModal from './AuthModal.jsx';
 
 /** 任务 id → 侧边栏图标（未识别的任务回退为 Activity） */
-const TASK_ICONS = { vessel: Waypoints, faz: CircleDot, layers: Layers, faz3d: Box };
+export const TASK_ICONS = { vessel: Waypoints, faz: CircleDot, layers: Layers, faz3d: Box };
 
 /**
- * 全局布局：左侧固定导航（Logo + 首页 + 任务列表 + 用户区），右侧内容区（Outlet）。
- * 任务列表在此统一获取，并通过 Outlet context 传给子页面。
+ * 全局布局：
+ * - 首页（/）：浅色左侧导航 + 手机底部 Tab 栏
+ * - 任务页（/task/:taskId）：铺满视口的深色标注工作台（导航集成到工作台顶栏，腾出完整视口给画布）
  */
 export default function Layout() {
   const { user, logout } = useAuth();
+  const isWorkspace = useMatch('/task/:taskId') != null;
   const [state, setState] = useState({ tasks: [], loading: true, error: null });
   const [authOpen, setAuthOpen] = useState(false);
   const [authTab, setAuthTab] = useState('login');
 
-  const openAuth = tab => {
+  const openAuth = useCallback(tab => {
     setAuthTab(tab);
     setAuthOpen(true);
-  };
+  }, []);
 
   const load = useCallback(() => {
     setState(prev => ({ ...prev, loading: true, error: null }));
@@ -33,6 +35,23 @@ export default function Layout() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const outletContext = {
+    tasks: state.tasks,
+    tasksLoading: state.loading,
+    tasksError: state.error,
+    reloadTasks: load,
+    openAuth,
+  };
+
+  if (isWorkspace) {
+    return (
+      <div className="h-screen overflow-hidden bg-[#0b0f17] text-slate-100 supports-[height:100dvh]:h-dvh">
+        <Outlet context={outletContext} />
+        <AuthModal open={authOpen} initialTab={authTab} dark onClose={() => setAuthOpen(false)} />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -125,7 +144,7 @@ export default function Layout() {
         </div>
       </aside>
 
-      {/* 手机（<md）：顶部栏（Logo + 用户区） */}
+      {/* 手机（<md）：顶部栏 */}
       <header className="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur md:hidden">
         <div className="flex min-w-0 items-center gap-2">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-sm">
@@ -167,12 +186,12 @@ export default function Layout() {
         )}
       </header>
 
-      {/* 主内容：桌面为左侧栏让位；手机为底部 Tab 栏 + 安全区让位 */}
+      {/* 主内容 */}
       <main className="min-h-screen pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:ml-56 md:pb-0">
-        <Outlet context={{ tasks: state.tasks, tasksLoading: state.loading, tasksError: state.error, reloadTasks: load }} />
+        <Outlet context={outletContext} />
       </main>
 
-      {/* 手机（<md）：底部 Tab 栏（首页 + 任务；超过 4 个任务时横向滚动） */}
+      {/* 手机（<md）：底部 Tab 栏 */}
       <nav className="fixed inset-x-0 bottom-0 z-40 flex overflow-x-auto border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
         <MobileTab to="/" end icon={Home} label="首页" />
         {state.tasks.map(task => {
@@ -186,10 +205,6 @@ export default function Layout() {
   );
 }
 
-/**
- * 侧边导航项，当前路由高亮（蓝色左条 + 蓝底）。
- * @param {{to: string, icon: import('lucide-react').LucideIcon, label: string, end?: boolean}} props
- */
 function NavItem({ to, icon: Icon, label, end = false }) {
   return (
     <NavLink
@@ -214,10 +229,6 @@ function NavItem({ to, icon: Icon, label, end = false }) {
   );
 }
 
-/**
- * 手机底部 Tab 项，当前路由高亮（蓝色图标 + 文案）。
- * @param {{to: string, icon: import('lucide-react').LucideIcon, label: string, end?: boolean}} props
- */
 function MobileTab({ to, icon: Icon, label, end = false }) {
   return (
     <NavLink

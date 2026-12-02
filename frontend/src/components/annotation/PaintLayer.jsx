@@ -1,44 +1,33 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useViewerInteraction } from './viewerInteraction.js';
 
-const MIN_BRUSH = 1;
-const MAX_BRUSH = 60;
 const DIM_RATIO = 0.3; // 非当前类别掩膜的弱化透明度比例（当前类别为基准 1.0）
 const OUTLINE_LIGHTEN = 0.55; // 描边色：类别色向白色提亮的比例
 const RING_LIFT = 48; // 触屏作画时光标环抬离指尖的距离（px），避免手指遮挡落点
+const LASSO_MIN_SCREEN_PX = 3; // 套索采样最小屏幕距离，防止过多冗余顶点
 
 /**
- * 编辑模式的掩膜渲染 + 画笔交互层。经 ImageViewer 的 stageExtra 进入缩放平移容器，
- * 逻辑坐标 = 影像原始像素坐标（与 LayersView 的边界曲线 canvas 同一约定）。
- *
- * 渲染：把各 key 的工作掩膜按类别色合成为一张 ImageData（后写的类别覆盖先写的）。
- * 分层：key === activeKey 的当前类别以全量 alpha 填充（showOutline 时外缘再描一圈提亮边），
- *       其余类别 alpha 按 DIM_RATIO 弱化，突出当前绘制目标；当前类别最后合成、盖在最上层，
- *       保证新画的笔画不会被其他类别盖成断线；
- *       canvas 级 opacity 仍是全局滑杆值（作用于所有层）。
- *       对照镜像面板（SegmentationView）只传当前类别的 entry，即可复用同一渲染。
- * 绘制：editing 时接管指针事件（左键；中/右键放行给 ImageViewer 平移），
- *       屏幕坐标经 getBoundingClientRect 线性映射回影像像素坐标。
- * 光标：系统光标隐藏，用 portal 到 body 的 fixed 圆环实时预览笔刷大小与落点（直径随缩放换算；
- *       必须 portal —— fixed 元素在带 transform 的祖先内会退化为其定位上下文），直接改 DOM 避免重渲染。
+ * 编辑模式的掩膜渲染 + 绘制交互层（画笔 / 橡皮 / 套索 / 油漆桶）。
+ * 经 ImageViewer 的 stageExtra 进入缩放平移容器，逻辑坐标 = 影像原始像素坐标。
  *
  * @param {{
  *   dims: {w: number, h: number},
- *   entries: Array<{key: string, data: Uint8Array, color: string}>, // 待渲染的掩膜（按叠放顺序）
- *   version: number,          // 编辑器版本号，变更触发重绘
+ *   entries: Array<{key: string, data: Uint8Array, color: string}>,
+ *   version: number,
  *   opacity: number,
- *   editing: boolean,         // false 时仅渲染不绘制（视图层在按住空格平移时也会置 false）
- *   tool: 'brush'|'eraser'|'pan',
- *   brushSize: number,        // 笔刷直径（影像像素）
- *   activeKey: string,        // 当前绘制目标（类别 key 或切片号）
- *   editor: object,           // useMaskEditor 返回值
- *   onFirstChange?: () => void,
- *   cursorColor?: string,     // 笔刷光标环颜色（当前类别色），缺省白色
- *   showOutline?: boolean,    // 当前类别掩膜外缘描边（边界高亮），缺省关闭
- *   onUndo?: () => void,      // Ctrl+Z
- *   onRedo?: () => void,      // Ctrl+Shift+Z / Ctrl+Y
- *   onBrushSizeChange?: (n: number) => void, // [ / ]
+ *   hideMasks?: boolean,       // 按住 V / 工具栏开关临时隐藏全部掩膜
+ *   editing: boolean,          // false 时仅渲染不绘制（如按住空格平移时）
+ *   tool: 'brush'|'eraser'|'lasso'|'bucket'|'pan',
+ *   brushSize: number,
+ *   activeKey: string,
+ *   allKeys?: string[],        // 全部可编辑类别 key（用于「擦除全部类别」）
+ *   eraseAll?: boolean,        // 橡皮 / 擦除模式是否作用于全部类别
+ *   subModeErase?: boolean,    // 套索 / 油漆桶的擦除模式（已合并 Alt 反转）
+ *   editor: object,            // useMaskEditor 返回值
+ *   onMutate?: (keys: string[]) => void, // 掩膜发生实际修改后的回调
+ *   cursorColor?: string,
+ *   showOutline?: boolean,
  * }} props
  */
 export default function PaintLayer({
@@ -46,23 +35,27 @@ export default function PaintLayer({
   entries,
   version,
   opacity,
+  hideMasks = false,
   editing,
   tool,
   brushSize,
   activeKey,
+  allKeys,
+  eraseAll = false,
+  subModeErase = false,
   editor,
-  onFirstChange,
+  onMutate,
   cursorColor,
   showOutline = false,
-  onUndo,
-  onRedo,
-  onBrushSizeChange,
 }) {
   const canvasRef = useRef(null);
-  const drawingRef = useRef(null); // {x, y} 影像坐标的上一采样点
-  const ringRef = useRef(null); // 笔刷光标环
-  const linkRef = useRef(null); // 触屏偏移光标的指尖连接线
-  const interaction = useViewerInteraction(); // ImageViewer 的手势/拒触状态（ref 直读，同步生效）
+  const drawingRef = useRef(null); // brush/eraser: {x, y}; bucket: true
+  const lassoRef = useRef(null); // { points: Array<{x,y}>, lastScreenX, lastScreenY, erase, keys }
+  const [lassoPreview, setLassoPreview] = useState(null); // { points, erase }
+  const ringRef = useRef(null);
+  const linkRef = useRef(null);
+  const lastPointerRef = useRef(null); // 记录上次指针位置，[ / ] 调大小时立即刷新光标环
+  const interaction = useViewerInteraction();
 
   // 掩膜合成渲染：其余类别按 DIM_RATIO 弱化并先画，当前类别全量 alpha + 可选描边最后画
   useEffect(() => {
@@ -76,16 +69,14 @@ export default function PaintLayer({
     const buf = img.data;
     const dimAlpha = Math.round(255 * DIM_RATIO);
     const { w, h } = dims;
-    // 当前类别必须最后合成：否则新画的笔画会被后画的弱化类别盖住，一条线显示成断断续续
     const top = entries.find(entry => entry?.key === activeKey);
-    const layers = entries.filter(entry => entry !== top); // 其余类别保持原叠放顺序
+    const layers = entries.filter(entry => entry !== top);
     if (top) layers.push(top);
     for (const entry of layers) {
       if (!entry?.data) continue;
       const mask = entry.data;
       const isActive = entry.key === activeKey;
       const [r, g, b] = hexRgb(entry.color);
-      // 描边色：类别色向白色提亮，在彩色填充与灰阶底图上都清晰可辨
       const er = Math.round(r + (255 - r) * OUTLINE_LIGHTEN);
       const eg = Math.round(g + (255 - g) * OUTLINE_LIGHTEN);
       const eb = Math.round(b + (255 - b) * OUTLINE_LIGHTEN);
@@ -108,37 +99,46 @@ export default function PaintLayer({
     ctx.putImageData(img, 0, 0);
   }, [dims, entries, version, activeKey, showOutline]);
 
-  // 快捷键：Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y 撤销重做，[ / ] 调笔刷大小
+  const paintActive = editing && tool !== 'pan';
+  const showBrushRing = paintActive && (tool === 'brush' || tool === 'eraser');
+
+  // 笔刷大小变化（如按 [ / ]）时立即刷新已显示的光标环，无需晃动鼠标
   useEffect(() => {
-    if (!editing || (!onUndo && !onRedo && !onBrushSizeChange)) return undefined;
-    const isTyping = el =>
-      el instanceof HTMLElement &&
-      (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
-    const handleKey = event => {
-      if (isTyping(event.target)) return;
-      const key = event.key.toLowerCase();
-      if ((event.ctrlKey || event.metaKey) && key === 'z') {
-        event.preventDefault();
-        if (event.shiftKey) onRedo?.();
-        else onUndo?.();
-      } else if ((event.ctrlKey || event.metaKey) && key === 'y') {
-        event.preventDefault();
-        onRedo?.();
-      } else if (!event.ctrlKey && !event.metaKey && (event.key === '[' || event.key === ']')) {
-        event.preventDefault();
-        const next = event.key === '[' ? brushSize - 1 : brushSize + 1;
-        onBrushSizeChange?.(Math.min(MAX_BRUSH, Math.max(MIN_BRUSH, next)));
-      }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [editing, brushSize, onUndo, onRedo, onBrushSizeChange]);
+    if (!showBrushRing) {
+      if (ringRef.current) ringRef.current.style.display = 'none';
+      if (linkRef.current) linkRef.current.style.display = 'none';
+      return;
+    }
+    const last = lastPointerRef.current;
+    const ring = ringRef.current;
+    const canvas = canvasRef.current;
+    if (!last || !ring || !canvas || !dims?.w || ring.style.display === 'none') return;
+    const pxPerImg = canvas.getBoundingClientRect().width / dims.w;
+    const d = Math.max(8, brushSize * pxPerImg);
+    const lift = last.pointerType === 'touch' ? RING_LIFT : 0;
+    ring.style.width = `${d}px`;
+    ring.style.height = `${d}px`;
+    ring.style.left = `${last.clientX - d / 2}px`;
+    ring.style.top = `${last.clientY - lift - d / 2}px`;
+  }, [brushSize, showBrushRing, dims?.w]);
+
+  // 退出编辑或切换工具时清理未完成的套索预览
+  useEffect(() => {
+    if (!editing || tool !== 'lasso') {
+      lassoRef.current = null;
+      setLassoPreview(null);
+    }
+  }, [editing, tool]);
 
   if (!dims?.w) return null;
 
-  const paintActive = editing && tool !== 'pan';
+  /** 计算本次操作的目标类别列表 */
+  const resolveTargetKeys = isErase => {
+    if (isErase && eraseAll && allKeys?.length > 1) return allKeys;
+    return activeKey ? [activeKey] : [];
+  };
 
-  /** 屏幕坐标 -> 影像像素坐标（CSS transform 下 rect 为变换后的实际矩形，线性映射即可） */
+  /** 屏幕坐标 -> 影像像素坐标 */
   const toImage = event => {
     const rect = canvasRef.current.getBoundingClientRect();
     return {
@@ -147,9 +147,10 @@ export default function PaintLayer({
     };
   };
 
-  /** 笔刷光标环：跟随指针，直径按当前缩放实时换算（屏幕 px / 影像 px），微小笔刷保底 8 屏幕 px 可见。
-      触屏（pointerType='touch'）时环抬到指尖上方 RING_LIFT px 并画一条连接线，避免手指遮挡落点 */
+  /** 更新笔刷光标环 */
   const moveRing = event => {
+    lastPointerRef.current = { clientX: event.clientX, clientY: event.clientY, pointerType: event.pointerType };
+    if (!showBrushRing) return;
     const ring = ringRef.current;
     const canvas = canvasRef.current;
     if (!ring || !canvas) return;
@@ -178,33 +179,53 @@ export default function PaintLayer({
     if (linkRef.current) linkRef.current.style.display = 'none';
   };
 
-  /** 双指手势打断：撤销刚起的半笔并停止绘制（ImageViewer 在第二指落下的捕获阶段同步调用） */
+  /** 双指手势打断：撤销刚起的手指笔画 / 取消套索 / 撤销误触填充 */
   const cancelCurrentStroke = () => {
+    if (lassoRef.current) {
+      lassoRef.current = null;
+      setLassoPreview(null);
+      return;
+    }
     if (!drawingRef.current) return;
     drawingRef.current = null;
     editor.cancelStroke?.();
     hideRing();
   };
 
-  const applyPaint = event => {
+  const applyBrush = (event, keys, isErase) => {
     const p = toImage(event);
     const prev = drawingRef.current;
-    editor.stroke(
-      activeKey,
-      prev ? prev.x : p.x,
-      prev ? prev.y : p.y,
+    const changed = editor.stroke(
+      keys,
+      prev && typeof prev === 'object' ? prev.x : p.x,
+      prev && typeof prev === 'object' ? prev.y : p.y,
       p.x,
       p.y,
-      Math.max(0.5, brushSize / 2), // brushSize=1 时半径 0.5 ≈ 单像素
-      tool === 'eraser',
+      Math.max(0.5, brushSize / 2),
+      isErase,
     );
-    drawingRef.current = p;
-    onFirstChange?.();
+    drawingRef.current = { x: p.x, y: p.y, keys, isErase };
+    if (changed.length) onMutate?.(changed);
   };
 
-  /** 手指/手掌是否不得起笔：双指手势进行中，或 Pencil 按下时（拒触） */
   const strokeBlocked = event =>
     Boolean(interaction?.twoFinger) || Boolean(interaction?.penActive && event.pointerType === 'touch');
+
+  const cursorStyle = !paintActive
+    ? 'default'
+    : showBrushRing
+      ? 'none'
+      : 'crosshair';
+
+  const lassoPointsStr = lassoPreview?.points?.length
+    ? lassoPreview.points.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ')
+    : '';
+
+  const lassoStrokeColor = lassoPreview?.erase
+    ? eraseAll && allKeys?.length > 1
+      ? '#fbbf24'
+      : '#f87171'
+    : cursorColor || '#38bdf8';
 
   return (
     <>
@@ -212,42 +233,108 @@ export default function PaintLayer({
         ref={canvasRef}
         className="absolute inset-0 h-full w-full touch-none"
         style={{
-          opacity,
+          opacity: hideMasks ? 0 : opacity,
           pointerEvents: paintActive ? 'auto' : 'none',
-          cursor: paintActive ? 'none' : 'default', // 系统光标隐藏，由光标环代替
+          cursor: cursorStyle,
+          transition: 'opacity 80ms ease-out',
         }}
         onPointerDown={event => {
-          if (!paintActive || event.button !== 0) return; // 中/右键不拦截，冒泡给 ImageViewer 平移
+          if (!paintActive || event.button !== 0) return;
           if (strokeBlocked(event)) return;
           event.stopPropagation();
-          moveRing(event); // 触屏立即显示偏移光标环（落点已画下，环在指尖上方可见）
-          event.currentTarget.setPointerCapture(event.pointerId);
-          editor.beginStroke(activeKey);
-          drawingRef.current = null;
-          applyPaint(event);
-          if (interaction) interaction.cancelPaint = cancelCurrentStroke; // 注册双指手势打断入口
+
+          if (tool === 'brush' || tool === 'eraser') {
+            const isErase = tool === 'eraser';
+            const keys = resolveTargetKeys(isErase);
+            if (!keys.length) return;
+            moveRing(event);
+            event.currentTarget.setPointerCapture(event.pointerId);
+            editor.beginStroke(keys);
+            drawingRef.current = null;
+            applyBrush(event, keys, isErase);
+            if (interaction) interaction.cancelPaint = cancelCurrentStroke;
+            return;
+          }
+
+          if (tool === 'lasso') {
+            const isErase = subModeErase;
+            const keys = resolveTargetKeys(isErase);
+            if (!keys.length) return;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            const p = toImage(event);
+            lassoRef.current = {
+              points: [p],
+              lastScreenX: event.clientX,
+              lastScreenY: event.clientY,
+              erase: isErase,
+              keys,
+            };
+            setLassoPreview({ points: [p], erase: isErase });
+            if (interaction) interaction.cancelPaint = cancelCurrentStroke;
+            return;
+          }
+
+          if (tool === 'bucket') {
+            const isErase = subModeErase;
+            const keys = resolveTargetKeys(isErase);
+            if (!keys.length) return;
+            const p = toImage(event);
+            const changed = editor.floodFill(keys, p.x, p.y, isErase);
+            if (changed.length) {
+              drawingRef.current = true; // 供双指缩放落第二指时回退误触填充
+              if (interaction) interaction.cancelPaint = cancelCurrentStroke;
+              onMutate?.(changed);
+            }
+          }
         }}
         onPointerMove={event => {
           if (!paintActive) return;
           if (interaction?.twoFinger) {
-            hideRing(); // 手势期间不出光标环
+            hideRing();
             return;
           }
-          moveRing(event);
-          if (!drawingRef.current || strokeBlocked(event)) return;
-          event.stopPropagation();
-          // 合并高采样率指针的中间帧（120Hz Pencil 等），快速拖动时笔迹更顺滑
-          const frames = event.nativeEvent.getCoalescedEvents?.() ?? [];
-          if (frames.length > 1) frames.forEach(frame => applyPaint(frame));
-          else applyPaint(event);
+          if (showBrushRing) moveRing(event);
+
+          if (tool === 'lasso') {
+            const cur = lassoRef.current;
+            if (!cur || strokeBlocked(event)) return;
+            event.stopPropagation();
+            const dist = Math.hypot(event.clientX - cur.lastScreenX, event.clientY - cur.lastScreenY);
+            if (dist < LASSO_MIN_SCREEN_PX) return;
+            cur.lastScreenX = event.clientX;
+            cur.lastScreenY = event.clientY;
+            cur.points.push(toImage(event));
+            setLassoPreview({ points: [...cur.points], erase: cur.erase });
+            return;
+          }
+
+          if (tool === 'brush' || tool === 'eraser') {
+            const cur = drawingRef.current;
+            if (!cur || typeof cur !== 'object' || strokeBlocked(event)) return;
+            event.stopPropagation();
+            const frames = event.nativeEvent.getCoalescedEvents?.() ?? [];
+            if (frames.length > 1) frames.forEach(frame => applyBrush(frame, cur.keys, cur.isErase));
+            else applyBrush(event, cur.keys, cur.isErase);
+          }
         }}
         onPointerUp={event => {
+          if (tool === 'lasso' && lassoRef.current) {
+            const cur = lassoRef.current;
+            lassoRef.current = null;
+            setLassoPreview(null);
+            if (cur.points.length >= 3) {
+              const changed = editor.fillPolygon(cur.keys, cur.points, cur.erase);
+              if (changed.length) onMutate?.(changed);
+            }
+          }
           drawingRef.current = null;
           if (interaction) interaction.cancelPaint = null;
-          if (event.pointerType === 'touch') hideRing(); // 手指没有 hover：抬指即隐藏，光标环不残留
+          if (event.pointerType === 'touch') hideRing();
           event.currentTarget.releasePointerCapture?.(event.pointerId);
         }}
         onPointerCancel={event => {
+          lassoRef.current = null;
+          setLassoPreview(null);
           drawingRef.current = null;
           if (interaction) interaction.cancelPaint = null;
           hideRing();
@@ -255,8 +342,34 @@ export default function PaintLayer({
         }}
         onPointerLeave={hideRing}
       />
-      {paintActive &&
-        /* 笔刷光标环 + 触屏指尖连接线：portal 到 body 的 fixed 定位跟随指针（在 transform 祖先内 fixed 会失效），直径已按缩放换算 */
+
+      {/* 套索实时矢量预览：高倍缩放下依然纤细锐利 */}
+      {lassoPreview && lassoPreview.points.length >= 2 && (
+        <svg
+          className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          viewBox={`0 0 ${dims.w} ${dims.h}`}
+          preserveAspectRatio="none"
+        >
+          <polygon
+            points={lassoPointsStr}
+            fill={lassoStrokeColor}
+            fillOpacity={lassoPreview.erase ? 0.16 : 0.24}
+            stroke="rgba(0,0,0,0.7)"
+            strokeWidth={3}
+            vectorEffect="non-scaling-stroke"
+          />
+          <polygon
+            points={lassoPointsStr}
+            fill="none"
+            stroke={lassoStrokeColor}
+            strokeWidth={1.75}
+            strokeDasharray={lassoPreview.erase ? '5 4' : 'none'}
+            vectorEffect="non-scaling-stroke"
+          />
+        </svg>
+      )}
+
+      {showBrushRing &&
         createPortal(
           <>
             <div
@@ -270,8 +383,13 @@ export default function PaintLayer({
               style={{
                 borderWidth: 2,
                 borderStyle: tool === 'eraser' ? 'dashed' : 'solid',
-                borderColor: tool === 'eraser' ? 'rgba(255,255,255,0.85)' : cursorColor || '#ffffff',
-                boxShadow: '0 0 0 1px rgba(0,0,0,0.65)', // 深色外圈：亮背景上也能看清
+                borderColor:
+                  tool === 'eraser'
+                    ? eraseAll && allKeys?.length > 1
+                      ? '#fbbf24'
+                      : 'rgba(255,255,255,0.9)'
+                    : cursorColor || '#ffffff',
+                boxShadow: '0 0 0 1px rgba(0,0,0,0.75)',
               }}
             />
           </>,

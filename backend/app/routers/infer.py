@@ -4,7 +4,6 @@
 返回该用户的标注版本：叠加层指向其标注文件、指标按其掩膜重算，并以
 is_edited / edited_by 标识。匿名或无标注版本时行为与原始 GT 完全一致。
 """
-import random
 import time
 from pathlib import Path
 
@@ -58,14 +57,19 @@ def infer(req: InferRequest, user: dict | None = Depends(auth.optional_user)) ->
     entry = registry.get_model(req.model)
     if entry is None or not entry.available:
         raise HTTPException(status_code=400, detail=f"模型 {req.model} 尚未接入")
+    if req.task_id not in entry.tasks:
+        raise HTTPException(status_code=400, detail=f"模型 {entry.name} 不支持任务 {task['name']}")
 
     sdir = SAMPLES_DIR / req.sample_id
     if not sdir.is_dir():
         raise HTTPException(status_code=404, detail=f"样本 {req.sample_id} 不存在")
 
-    time.sleep(random.uniform(0.4, 0.8))  # 人为延迟，模拟推理耗时
-
-    result = registry.dispatch(req.model, req.task_id, sdir, req.sample_id)
+    # ground-truth 只是读取标注文件，不再人为 sleep 模拟推理耗时：
+    # 前端切换样本即自动加载，任何人为延迟都会直接变成标注人员的等待时间
+    try:
+        result = registry.dispatch(req.model, req.task_id, sdir, req.sample_id)
+    except RuntimeError as exc:  # 真实模型推理失败（输入投影缺失、显存不足等）
+        raise HTTPException(status_code=500, detail=f"模型推理失败：{exc}") from exc
     is_edited, edited_by = False, None
     target = _resolve_target_user(req.view_as, user)
     # 用户标注版本基于 GT fork，仅对 ground-truth 模型生效；未来模型 predictor 可按需接入

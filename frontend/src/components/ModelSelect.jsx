@@ -1,18 +1,14 @@
 /**
- * 顶栏模型选择器：不可用的模型禁用并标注"暂未接入"。
- * @param {{
- *   models: Array<{id: string, name: string, available: boolean}>,
- *   value: string,
- *   onChange: (id: string) => void,
- *   disabled?: boolean,
- * }} props
+ * 模型选择器：不可用的模型禁用并标注“暂未接入”。支持浅色与工作台深色紧凑模式。
  */
-export default function ModelSelect({ models, value, onChange, disabled = false }) {
+export default function ModelSelect({ models, value, onChange, disabled = false, dark = false, compact = false }) {
   return (
     <label className="block">
-      <span className="mb-1 block text-xs font-medium text-slate-500">模型</span>
+      {!compact && (
+        <span className={`mb-1 block text-xs font-medium ${dark ? 'text-slate-400' : 'text-slate-500'}`}>模型</span>
+      )}
       <select
-        className="select-input"
+        className={dark ? 'ws-select' : 'select-input'}
         value={value}
         disabled={disabled || models.length === 0}
         onChange={event => onChange(event.target.value)}
